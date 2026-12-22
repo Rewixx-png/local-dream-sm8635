@@ -1,0 +1,13 @@
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index 7a7258c..caa2c8c 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -564,7 +564,7 @@ private:
+     // to im2col + mul_mat would otherwise silently multiply scrambled weights.
+     void warn_if_hmx_weight_fallback(GGMLRunnerContext* ctx) {
+         static bool warned = false;
+-        if (warned || ctx->backend == nullptr) {
++        if (warned || ctx->backend == nullptr || !ctx->conv2d_direct_enabled) {
+             return;
+         }
+         const bool hmx_shape =

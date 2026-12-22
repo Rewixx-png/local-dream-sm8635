@@ -1,0 +1,316 @@
+name: Build Local Dream SM8635 ARM64 APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_NDK_VERSION: "29.0.14206865"
+  HEXAGON_SDK_VERSION: "6.7.0.0"
+  HEXAGON_SDK_URL: "https://github.com/snapdragon-toolchain/hexagon-sdk/releases/download/v6.7.0.0/hexagon-sdk-v6.7.0.0-amd64-lnx.tar.xz"
+
+jobs:
+  dit-engine-and-sim-tests:
+    name: DiT Engine (libdit_engine.so + Hexagon v73..v85 + Sim Tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install build & simulator dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build libgmp10 libncurses6 xz-utils
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}" > /dev/null
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Cache Hexagon SDK ${{ env.HEXAGON_SDK_VERSION }}
+        id: cache-hexagon
+        uses: actions/cache@v4
+        with:
+          path: ~/hexagon-sdk
+          key: hexagon-sdk-${{ env.HEXAGON_SDK_VERSION }}-v1
+
+      - name: Download Hexagon SDK ${{ env.HEXAGON_SDK_VERSION }}
+        if: steps.cache-hexagon.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/hexagon-sdk
+          curl -fSL "${HEXAGON_SDK_URL}" -o /tmp/hexagon-sdk.tar.xz
+          tar -xJf /tmp/hexagon-sdk.tar.xz -C ~/hexagon-sdk
+          rm -f /tmp/hexagon-sdk.tar.xz
+
+      - name: Locate Hexagon SDK root
+        run: |
+          MARK=$(find ~/hexagon-sdk -maxdepth 4 -name setup_sdk_env.source | sort -V | tail -1)
+          test -n "${MARK}"
+          HEX_ROOT=$(dirname "${MARK}")
+          echo "HEXAGON_SDK_ROOT=${HEX_ROOT}" >> "${GITHUB_ENV}"
+          echo "Found HEXAGON_SDK_ROOT=${HEX_ROOT}"
+
+      - name: Build libdit_engine.so and Hexagon DSP skels (v73..v85)
+        run: |
+          bash app/src/main/cpp/dit/build.sh
+
+      - name: Verify zero __qf_* runtime symbols in Hexagon DSP skels
+        run: |
+          python3 - <<'PY'
+          import glob, sys
+          skels = sorted(glob.glob("app/src/main/assets/ditlibs/libggml-htp-v*.so"))
+          assert len(skels) == 5, f"Expected 5 skels, got {skels}"
+          bad = []
+          for s in skels:
+              data = open(s, "rb").read()
+              if b"__qf_" in data:
+                  bad.append(s)
+              print(f"OK {s}: {len(data):,} bytes, no __qf_*")
+          if bad:
+              print(f"ERROR: Found forbidden __qf_* runtime symbols in: {bad}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Run Host C++ CPU ConvRot & 4 MiB VTCM unit tests
+        run: |
+          g++ -O2 -std=c++17 tests/test_convrot_cpu.cpp -lm -o /tmp/test_convrot_cpu
+          /tmp/test_convrot_cpu
+
+      - name: Run Hexagon v73 simulator tests (4 MiB VTCM ConvRot W4A8 + W4-via-W8A8 + INT8 FA)
+        run: |
+          set -euo pipefail
+          TOOLS_BIN=$(ls -d "${HEXAGON_SDK_ROOT}"/tools/HEXAGON_Tools/*/Tools/bin | sort -V | tail -1)
+          GGML_TREE="${PWD}/app/src/main/cpp/3rdparty/stable-diffusion.cpp/ggml"
+          HTP_DIR="${GGML_TREE}/src/ggml-hexagon/htp"
+          QURT_INC="${HEXAGON_SDK_ROOT}/rtos/qurt/computev73/include"
+
+          mkdir -p /tmp/simlibs
+          NCURSES6=$(ldconfig -p | awk '/libncurses\.so\.6/ {print $NF; exit}')
+          TINFO6=$(ldconfig -p | awk '/libtinfo\.so\.6/ {print $NF; exit}')
+          [ -n "${NCURSES6}" ] && ln -sf "${NCURSES6}" /tmp/simlibs/libncurses.so.5
+          [ -n "${TINFO6}" ] && ln -sf "${TINFO6}" /tmp/simlibs/libtinfo.so.5
+          export LD_LIBRARY_PATH="/tmp/simlibs:${LD_LIBRARY_PATH:-}"
+
+          COMMON_FLAGS=(
+            -mv73 -mhvx -mhvx-length=128B -mhmx -O2 -DNDEBUG -w
+            -I"${HEXAGON_SDK_ROOT}/incs"
+            -I"${HEXAGON_SDK_ROOT}/incs/stddef"
+            -I"${HTP_DIR}"
+            -I"${HTP_DIR}/.."
+            -I"${HTP_DIR}/../.."
+            -I"${GGML_TREE}/include"
+            -I"${QURT_INC}/qurt"
+            -I"${QURT_INC}/posix"
+            -I"${QURT_INC}"
+          )
+
+          "${TOOLS_BIN}/hexagon-clang" "${COMMON_FLAGS[@]}" tests/test_convrot_sim.c -o /tmp/test_convrot_sim -lhexagon
+          "${TOOLS_BIN}/hexagon-sim" -mv73 --quiet /tmp/test_convrot_sim | tee /tmp/convrot_sim.log
+          grep -q "test_convrot_sim: PASS" /tmp/convrot_sim.log
+
+          # Negative control: zeroed output MUST fail
+          "${TOOLS_BIN}/hexagon-clang" "${COMMON_FLAGS[@]}" -DCONTROL tests/test_convrot_sim.c -o /tmp/test_convrot_sim_ctrl -lhexagon
+          if "${TOOLS_BIN}/hexagon-sim" -mv73 --quiet /tmp/test_convrot_sim_ctrl; then
+            echo "ERROR: negative control unexpectedly passed"
+            exit 1
+          else
+            echo "Negative control correctly detected zeroed output"
+          fi
+
+          "${TOOLS_BIN}/hexagon-clang" "${COMMON_FLAGS[@]}" tests/test_w8a8_sim.c -o /tmp/test_w8a8_sim -lhexagon
+          "${TOOLS_BIN}/hexagon-sim" -mv73 --quiet /tmp/test_w8a8_sim | tee /tmp/w8a8_sim.log
+          grep -q "test_w8a8_sim: PASS" /tmp/w8a8_sim.log
+
+      - name: Upload DiT engine & Hexagon skels artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dit-engine-arm64
+          path: |
+            app/src/main/jniLibs/arm64-v8a/libdit_engine.so
+            app/src/main/assets/ditlibs/libggml-htp-v*.so
+          if-no-files-found: error
+
+  core-native:
+    name: Core Native Binary (libstable_diffusion_core.so + QNN 2.51)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install build dependencies & Rust Android target
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+          rustup target add aarch64-linux-android
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}" > /dev/null
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Cache QNN SDK 2.51.0.260929 (trimmed runtime)
+        id: cache-qnn
+        uses: actions/cache@v4
+        with:
+          path: ~/qnn-sdk-2.51.0.260929
+          key: qnn-sdk-2.51.0.260929-v1
+
+      - name: Fetch QNN SDK 2.51.0.260929 via HTTP Range
+        if: steps.cache-qnn.outputs.cache-hit != 'true'
+        run: |
+          python3 scripts/fetch_qnn_sdk.py ~/qnn-sdk-2.51.0.260929
+
+      - name: Build libstable_diffusion_core.so (arm64-v8a)
+        run: |
+          set -euo pipefail
+          export QNN_SDK_ROOT="${HOME}/qnn-sdk-2.51.0.260929"
+          cd app/src/main/cpp
+          cmake -B build/android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_ANDROID_NDK="${ANDROID_NDK_ROOT}" \
+            -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-21 \
+            -DANDROID_NATIVE_API_LEVEL=21 \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DCMAKE_SYSTEM_VERSION=21 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQNN_DEBUG_ENABLE=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.10 \
+            -DQNN_SDK_ROOT="${QNN_SDK_ROOT}"
+          cmake --build build/android -j "$(nproc)"
+
+          mkdir -p ../assets/qnnlibs ../jniLibs/arm64-v8a ../assets/licenses/qnn-2.51.0.260929
+          cp build/android/qnnlibs/*.so ../assets/qnnlibs/
+          cp build/android/bin/arm64-v8a/libstable_diffusion_core.so ../jniLibs/arm64-v8a/
+          cp build/android/qnn-notices/* ../assets/licenses/qnn-2.51.0.260929/
+          (cd ../assets/qnnlibs && sha256sum *.so) > ../assets/licenses/qnn-2.51.0.260929/SHA256SUMS
+          ls -lh ../jniLibs/arm64-v8a/libstable_diffusion_core.so
+
+      - name: Upload core native & QNN runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-native-arm64
+          path: |
+            app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so
+            app/src/main/assets/qnnlibs/*.so
+            app/src/main/assets/licenses/qnn-2.51.0.260929/*
+          if-no-files-found: error
+
+  android-apk:
+    name: Lint, Unit Tests & Assemble ARM64 APK
+    runs-on: ubuntu-latest
+    needs: [dit-engine-and-sim-tests, core-native]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Android SDK platform 37.0 & build-tools 37.0.0
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.0" "build-tools;37.0.0" > /dev/null
+
+      - name: Download DiT engine artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dit-engine-arm64
+          path: .
+
+      - name: Download core native artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: core-native-arm64
+          path: .
+
+      - name: Prepare APK signing keystore
+        env:
+          RELEASE_STORE_BASE64: ${{ secrets.RELEASE_STORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "${RELEASE_STORE_BASE64}" ]; then
+            echo "${RELEASE_STORE_BASE64}" | base64 -d > /tmp/release.jks
+            echo "STORE_FILE=/tmp/release.jks" >> "${GITHUB_ENV}"
+            echo "STORE_PASS=${RELEASE_STORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "KEY_ALIAS=${RELEASE_KEY_ALIAS}" >> "${GITHUB_ENV}"
+            echo "KEY_PASS=${RELEASE_KEY_PASSWORD}" >> "${GITHUB_ENV}"
+          else
+            keytool -genkeypair -v -keystore /tmp/localdream-ci.jks -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias localdream -storepass localdream -keypass localdream \
+              -dname "CN=LocalDream SM8635 CI, OU=Mobile, O=LocalDream, L=Unknown, S=Unknown, C=US"
+            echo "STORE_FILE=/tmp/localdream-ci.jks" >> "${GITHUB_ENV}"
+            echo "STORE_PASS=localdream" >> "${GITHUB_ENV}"
+            echo "KEY_ALIAS=localdream" >> "${GITHUB_ENV}"
+            echo "KEY_PASS=localdream" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run ktlint, detekt, unit tests, and assemble ARM64 Release APK
+        run: |
+          ./gradlew \
+            :app:ktlintCheck \
+            :app:detekt \
+            :app:testBasicDebugUnitTest \
+            :app:assembleBasicRelease \
+            -PRELEASE_STORE_FILE="${STORE_FILE}" \
+            -PRELEASE_STORE_PASSWORD="${STORE_PASS}" \
+            -PRELEASE_KEY_ALIAS="${KEY_ALIAS}" \
+            -PRELEASE_KEY_PASSWORD="${KEY_PASS}"
+
+      - name: Verify APK contents & package ID
+        run: |
+          set -euo pipefail
+          APK=$(find app/build/outputs/apk/basic/release -name "*.apk" | head -1)
+          test -f "${APK}"
+          echo "Built APK: ${APK} ($(stat -c%s "${APK}") bytes)"
+          "${ANDROID_HOME}/build-tools/37.0.0/aapt2" dump badging "${APK}" | grep -E "package:|native-code:"
+          "${ANDROID_HOME}/build-tools/37.0.0/aapt2" dump badging "${APK}" | grep -q "name='io.github.xororz.localdream'"
+          unzip -l "${APK}" | grep -E "libdit_engine\.so|libstable_diffusion_core\.so|libggml-htp-v|libQnnHtpV73"
+          for req in \
+            "lib/arm64-v8a/libdit_engine.so" \
+            "lib/arm64-v8a/libstable_diffusion_core.so" \
+            "assets/ditlibs/libggml-htp-v73.so" \
+            "assets/ditlibs/libggml-htp-v75.so" \
+            "assets/ditlibs/libggml-htp-v79.so" \
+            "assets/ditlibs/libggml-htp-v81.so" \
+            "assets/ditlibs/libggml-htp-v85.so" \
+            "assets/qnnlibs/libQnnHtpV73Skel.so"; do
+            unzip -l "${APK}" | grep -q "${req}" || { echo "Missing ${req} in APK!"; exit 1; }
+          done
+          mkdir -p dist
+          cp "${APK}" dist/
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload ARM64 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-dream-sm8635-apk
+          path: dist/*
+          if-no-files-found: error

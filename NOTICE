@@ -1,0 +1,33 @@
+Third-Party Notices and Attribution
+===================================
+
+This build of Local Dream (licensed under CC BY-NC 4.0) integrates and adapts
+components from the following third-party projects for Snapdragon 8s Gen 3
+(SM8635 / Hexagon v73, 4 MiB VTCM, INT8-only HMX) support:
+
+1. llama.cpp (ggml-hexagon INT8 W8A8 HMX kernels)
+   - Source: https://github.com/ggml-org/llama.cpp (commits 6790357d4f, fb8774a79)
+   - Files: hmx-mm-w8a8-kernels.h, hmx-w8a8-utils.h, hmx-w8a8-compat.h,
+     fixed-point INT HMX macros in hmx-utils.h, hmx_fa_w8a8_q_prep_quad_f32
+   - Copyright (c) 2023-2026 The ggml authors
+   - License: MIT License (https://opensource.org/licenses/MIT)
+
+2. nightmare-mobile (Hexagon INT8 HMX drivers, INT8 Flash Attention, v73 fixes)
+   - Source: https://github.com/AbrahamPaulJ/nightmare-mobile
+   - Components adapted: W8A8 matmul driver (matmul-w8a8.c, MXFP4 support),
+     INT8 HMX Flash Attention with key-partitioning (flash-attn-w8a8.c/.h),
+     4 MiB VTCM GroupNorm vector-chunking fix, work-queue barrier fix, and
+     HMX startup self-test design.
+   - Copyright (c) 2026 Abraham Paul Jaison
+   - License: Creative Commons Attribution-NonCommercial 4.0 International
+     (CC BY-NC 4.0, https://creativecommons.org/licenses/by-nc/4.0/)
+   - Modifications made: Integrated into Local Dream's ggml-hexagon backend
+     alongside W4A8 ConvRot (weight.n:2x with in-VTCM weight.b:deep fallback),
+     CPU ConvRot fallback, SM8635 3-way HMX capability probe, and output
+     sanity validation.
+
+3. Local Dream PR #390 (yukkuri-Dev)
+   - Components integrated: v73 2D DMA split, pre-v79 GroupNorm QFloat32 fix,
+     RMSNorm+SiLU DMA fix, 256 MiB FastRPC vmem probe, soft-fail queue recovery,
+     Qwen-Image 2.1 graph cutting, and HTP compute buffer limit handling.
+   - License: CC BY-NC 4.0 (Local Dream project license).
