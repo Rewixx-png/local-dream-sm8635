@@ -233,13 +233,24 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: dit-engine-arm64
-          path: .
+          path: app/src/main
 
       - name: Download core native artifact
         uses: actions/download-artifact@v4
         with:
           name: core-native-arm64
-          path: .
+          path: app/src/main
+
+      - name: Verify staged native libraries and DSP skels
+        run: |
+          set -euo pipefail
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+          ls -lh app/src/main/assets/ditlibs/
+          ls -lh app/src/main/assets/qnnlibs/ | head -n 30
+          test -f app/src/main/jniLibs/arm64-v8a/libdit_engine.so
+          test -f app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so
+          test -f app/src/main/assets/ditlibs/libggml-htp-v73.so
+          test -f app/src/main/assets/qnnlibs/libQnnHtpV73Skel.so
 
       - name: Prepare APK signing keystore
         env:
@@ -286,9 +297,11 @@ jobs:
           APK=$(find app/build/outputs/apk/basic/release -name "*.apk" | head -1)
           test -f "${APK}"
           echo "Built APK: ${APK} ($(stat -c%s "${APK}") bytes)"
-          "${ANDROID_HOME}/build-tools/37.0.0/aapt2" dump badging "${APK}" | grep -E "package:|native-code:"
-          "${ANDROID_HOME}/build-tools/37.0.0/aapt2" dump badging "${APK}" | grep -q "name='io.github.xororz.localdream'"
-          unzip -l "${APK}" | grep -E "libdit_engine\.so|libstable_diffusion_core\.so|libggml-htp-v|libQnnHtpV73"
+          BADGING=$("${ANDROID_HOME}/build-tools/37.0.0/aapt2" dump badging "${APK}")
+          echo "${BADGING}" | grep -E "package:|native-code:"
+          grep -q "name='io.github.xororz.localdream'" <<< "${BADGING}"
+          APK_LIST=$(unzip -l "${APK}")
+          echo "${APK_LIST}" | grep -E "libdit_engine\.so|libstable_diffusion_core\.so|libggml-htp-v|libQnnHtpV73"
           for req in \
             "lib/arm64-v8a/libdit_engine.so" \
             "lib/arm64-v8a/libstable_diffusion_core.so" \
@@ -298,7 +311,7 @@ jobs:
             "assets/ditlibs/libggml-htp-v81.so" \
             "assets/ditlibs/libggml-htp-v85.so" \
             "assets/qnnlibs/libQnnHtpV73Skel.so"; do
-            unzip -l "${APK}" | grep -q "${req}" || { echo "Missing ${req} in APK!"; exit 1; }
+            grep -q "${req}" <<< "${APK_LIST}" || { echo "Missing ${req} in APK!"; exit 1; }
           done
           mkdir -p dist
           cp "${APK}" dist/
