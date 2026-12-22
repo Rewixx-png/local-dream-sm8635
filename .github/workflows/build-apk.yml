@@ -118,14 +118,11 @@ jobs:
           "${TOOLS_BIN}/hexagon-sim" -mv73 --quiet /tmp/test_convrot_sim | tee /tmp/convrot_sim.log
           grep -q "test_convrot_sim: PASS" /tmp/convrot_sim.log
 
-          # Negative control: zeroed output MUST fail
+          # Negative control: zeroed output MUST report FAIL (hexagon-sim itself exits 0)
           "${TOOLS_BIN}/hexagon-clang" "${COMMON_FLAGS[@]}" -DCONTROL tests/test_convrot_sim.c -o /tmp/test_convrot_sim_ctrl -lhexagon
-          if "${TOOLS_BIN}/hexagon-sim" -mv73 --quiet /tmp/test_convrot_sim_ctrl; then
-            echo "ERROR: negative control unexpectedly passed"
-            exit 1
-          else
-            echo "Negative control correctly detected zeroed output"
-          fi
+          "${TOOLS_BIN}/hexagon-sim" -mv73 --quiet /tmp/test_convrot_sim_ctrl | tee /tmp/convrot_sim_ctrl.log
+          grep -q "test_convrot_sim: FAIL" /tmp/convrot_sim_ctrl.log
+          echo "Negative control correctly detected zeroed output"
 
           "${TOOLS_BIN}/hexagon-clang" "${COMMON_FLAGS[@]}" tests/test_w8a8_sim.c -o /tmp/test_w8a8_sim -lhexagon
           "${TOOLS_BIN}/hexagon-sim" -mv73 --quiet /tmp/test_w8a8_sim | tee /tmp/w8a8_sim.log

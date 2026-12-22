@@ -662,3 +662,25 @@ index f875fac..8f97702 100644
 +tokenizers = { version = "=0.21.1", default-features = false, features = ["onig"] }
  serde = { version = "1.0", features = [ "derive" ] }
  serde_json = "1.0"
+diff --git a/rust/src/lib.rs b/rust/src/lib.rs
+index 1a2b3c4..5d6e7f8 100644
+--- a/rust/src/lib.rs
++++ b/rust/src/lib.rs
+@@ -215,7 +215,7 @@ extern "C" fn tokenizers_get_decode_str(
+ ) {
+     unsafe {
+         *out_cstr = (*handle).decode_str.as_mut_ptr();
+-        *out_len = (*handle).decode_str.len();
++        *out_len = (&(*handle).decode_str).len();
+     }
+ }
+ 
+@@ -248,7 +248,7 @@ extern "C" fn tokenizers_id_to_token(
+         };
+ 
+         *out_cstr = (*handle).id_to_token_result.as_mut_ptr();
+-        *out_len = (*handle).id_to_token_result.len();
++        *out_len = (&(*handle).id_to_token_result).len();
+     }
+ }
+ 
