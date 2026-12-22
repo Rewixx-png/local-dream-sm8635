@@ -25,6 +25,10 @@ detekt {
     source.setFrom(files("src/main/java", "src/main/kotlin"))
 }
 
+tasks.withType<io.gitlab.arturbosch.detekt.Detekt>().configureEach {
+    jvmTarget = "17"
+}
+
 android {
     namespace = "io.github.xororz.localdream"
     compileSdk = 37
